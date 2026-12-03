@@ -620,12 +620,60 @@ def ler_filtros(paj_norm: str) -> dict:
 
 def salvar_filtros(paj_norm: str, nbs: str, protocolos: str) -> dict:
     """Grava os filtros de NB / protocolo (PAT) do PAJ — normalizados como lista separada
-    por vírgula. Vazio = sem filtro (baixa tudo o que a pretensão manda)."""
+    por vírgula. Vazio = sem filtro (baixa tudo o que a pretensão manda). Se o PAJ já
+    passou pela 1ª rodada (tem lista de batimento) e ainda NÃO foi revisado manualmente
+    (`revisado=False` — nenhum "Baixar mais"/"Salvar seleção" até agora), reaplica o
+    filtro na hora sobre os itens ainda não baixados — senão o filtro só valeria para um
+    PAJ que ainda nem tem lista de batimento, e o caso mais comum de usar este filtro
+    (PAJ pausado por "Múltiplos Requerimentos", que só é detectado DEPOIS da 1ª rodada)
+    ficava sem nenhum efeito (bug identificado 2026-11-30, PAJs 04234/04492)."""
     d = {"nbs": ", ".join(_itens_filtro(nbs)), "protocolos": ", ".join(_itens_filtro(protocolos))}
     arq = _arq_filtros(paj_norm)
     arq.parent.mkdir(parents=True, exist_ok=True)
     arq.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {"ok": True, **d}
+    reaplicado = _reaplicar_filtro_em_batimento(paj_norm)
+    return {"ok": True, **d, "reaplicado": reaplicado}
+
+
+def _reaplicar_filtro_em_batimento(paj_norm: str) -> bool:
+    """Reaplica o filtro de NB/protocolo (lido agora de `ler_filtros`) sobre a lista de
+    batimento JÁ EXISTENTE do assistido deste PAJ — só quando ainda não foi revisada
+    manualmente (`revisado=False`; a seleção manual sempre se sobrepõe a regra
+    automática, nunca mexe aqui). Recalcula `incluir`/`detalhe` de cada item ainda não
+    baixado a partir do que já está na lista — sem nova consulta ao SAT — preservando
+    qualquer exclusão por outro motivo mais fundamental (pretensão/levantamento). Retorna
+    True se algo mudou."""
+    from ingestao import sat_utils
+    pasta = pasta_arquivos_sat(paj_norm)
+    bat = ler_batimento(pasta)
+    itens = bat.get("itens") or []
+    if not itens or bat.get("revisado"):
+        return False
+    filtros = ler_filtros(paj_norm)
+    nb_filtro = {sat_utils.nb_digits(x) for x in _itens_filtro(filtros.get("nbs", ""))}
+    nb_filtro.discard("")
+    prot_filtro = {re.sub(r"\D", "", x) for x in _itens_filtro(filtros.get("protocolos", ""))}
+    prot_filtro.discard("")
+    mudou = False
+    for it in itens:
+        if it.get("status") == "baixado":
+            continue
+        detalhe_atual = it.get("detalhe") or ""
+        if detalhe_atual == "Download não previsto para essa pretensão" or detalhe_atual.startswith("levantamento:"):
+            continue  # motivo mais fundamental — filtro de NB/protocolo não se aplica
+        key, sub = it.get("key", ""), it.get("sub", "")
+        incluir, motivo = True, ""
+        if key == "pat" and prot_filtro and re.sub(r"\D", "", sub) not in prot_filtro:
+            incluir, motivo = False, "fora do filtro de protocolo"
+        elif key != "pat" and sub and nb_filtro and sat_utils.nb_digits(sub) not in nb_filtro:
+            incluir, motivo = False, "fora do filtro de NB"
+        if it.get("incluir") != incluir or detalhe_atual != motivo:
+            it["incluir"] = incluir
+            it["detalhe"] = motivo
+            mudou = True
+    if mudou:
+        _salvar_batimento(pasta, itens)
+    return mudou
 
 
 def _classe_de_papel(papel: str, n_assistido: int = 2) -> str:
@@ -1232,6 +1280,12 @@ async def _detalhes_caixa(item: dict) -> dict:
             bruto = {}
             erro = str(e) or e.__class__.__name__
             _log.warning("falha ao ler detalhes do PAJ %s na caixa de grupo: %s", paj_norm, erro)
+        # `detalhes_paj` já devolve {"erro": ...} (nunca {} puro) quando a leitura falhou
+        # — ver comentário lá. Sem isto, um {} de falha silenciosa era indistinguível de
+        # um PAJ que de fato não tem CPF/assistido, e acabava CACHEADO como sucesso por
+        # 10 min (bug relatado pelo usuário, 2026-12-02).
+        if not erro and bruto.get("erro"):
+            erro = bruto["erro"]
         pret = (bruto.get("pretensao") or "").strip()
         det = {"cpf": (bruto.get("cpf") or "").strip(),
                "pretensao": (_extrair_pretensao_pura(pret) or pret).strip(),
@@ -1245,6 +1299,44 @@ async def _detalhes_caixa(item: dict) -> dict:
     return det
 
 
+# Conjuntos de status de cada etapa que contam como "ok" (sem necessidade de retentativa)
+# — usados para montar o selo "Movimentado/Tramitado/Concluído" da Fila Automática e
+# decidir quando mostrar a bolinha vermelha de erro (pedido do usuário, 2026-12-02,
+# a partir do PAJ 04907: movimentou e tramitou certo, só a conclusão do trâmite
+# originário falhou). "ja_ausente" (conclusão) conta como ok: o trâmite já não está
+# mais na caixa/grupo — não há nada a retentar, mesmo não tendo sido ESTA execução a
+# concluir.
+_ETAPA_OK = {
+    "mov": {"movimentado"},
+    "tram": {"tramitado", "nao_tramitado", "ja_foi"},
+    "concl": {"concluido", "ja_ausente"},
+}
+_ETAPA_NAO_SE_APLICA = {"nao_aplicavel"}
+
+
+def _etapa_info(status: str, chave: str, detalhe: str = "", **extra) -> dict:
+    """{status, ok, detalhe, ...extra} de UMA etapa: ok=True (sucesso), False (falhou —
+    mostra botão de retentativa) ou None (não tentada ainda / não se aplica a este PAJ)."""
+    if not status or status in _ETAPA_NAO_SE_APLICA:
+        return {"status": status or "", "ok": None, "detalhe": detalhe, **extra}
+    return {"status": status, "ok": status in _ETAPA_OK[chave], "detalhe": detalhe, **extra}
+
+
+def _etapas_do_historico(paj_norm: str) -> dict | None:
+    """Resumo por etapa (mov/tram/concl) do ÚLTIMO processamento deste PAJ, para a
+    seção retrátil da Fila Automática. None se o PAJ nunca foi processado."""
+    rec = historico_sat.por_paj_norm(paj_norm)
+    if not rec:
+        return None
+    etapas = {
+        "mov": _etapa_info(rec.get("mov_status", ""), "mov", rec.get("mov_detalhe", "")),
+        "tram": _etapa_info(rec.get("tram_status", ""), "tram", rec.get("tram_detalhe", ""),
+                            caixa=rec.get("tram_caixa", "")),
+        "concl": _etapa_info(rec.get("concluido_status", ""), "concl", rec.get("concluido_detalhe", "")),
+    }
+    return {"etapas": etapas, "ts": rec.get("ts", ""), "rec_id": rec.get("id", "")}
+
+
 def _campos_locais(paj_norm: str, id_tramite: str = "") -> dict:
     """Campos de um item da fila que vêm SÓ do disco local/histórico — nunca do SISDPU
     (`id_tramite` é só a CHAVE de busca no histórico local; o valor em si já veio
@@ -1254,6 +1346,9 @@ def _campos_locais(paj_norm: str, id_tramite: str = "") -> dict:
     ja = historico_sat.por_id_tramite(id_tramite) if id_tramite else None
     pasta_principal = pasta_arquivos_sat(paj_norm)
     multiplos, multiplos_detalhe, multiplos_revisado = _multiplos_requerimentos(pasta_principal)
+    ultima_tentativa = _etapas_do_historico(paj_norm)
+    tem_falha_etapa = bool(ultima_tentativa and
+                           any(e.get("ok") is False for e in ultima_tentativa["etapas"].values()))
     return {
         "n_arquivos": len(arquivos),
         "n_instituidor": len(listar_arquivos_instituidor(paj_norm)),
@@ -1269,6 +1364,8 @@ def _campos_locais(paj_norm: str, id_tramite: str = "") -> dict:
         "multiplos_requerimentos": multiplos,
         "multiplos_detalhe": multiplos_detalhe,
         "multiplos_revisado": multiplos_revisado,
+        "ultima_tentativa": ultima_tentativa,
+        "tem_falha_etapa": tem_falha_etapa,
     }
 
 
@@ -1764,6 +1861,95 @@ async def processar_paj_stream(
         with __import__("contextlib").suppress(Exception):
             _remover_de_sincronizacao(paj_norm)
     yield {"done": True, "resultado": {"ok": bool(dry_run or anexacao_ok), "status": status, "detalhe": detalhe}}
+
+
+def _status_geral_apos_retentativa(mov_status: str, tram_status: str, concluido_status: str) -> tuple[str, str]:
+    """Mesma regra de `processar_paj_stream` (acima) para o status GERAL, reaplicada
+    depois de uma retentativa manual de UMA etapa isolada (tramitação ou conclusão)."""
+    if mov_status not in _ETAPA_OK["mov"]:
+        return "falha", "Falha na movimentação."
+    if tram_status not in (_ETAPA_OK["tram"] | _ETAPA_NAO_SE_APLICA):
+        return "parcial", "Movimentou, mas falhou a tramitação."
+    if concluido_status in (_ETAPA_OK["concl"] | _ETAPA_NAO_SE_APLICA):
+        return "concluido", "Fluxo concluído (após retentativa manual de etapa)."
+    return "parcial", "Movimentou e tramitou, mas a conclusão do trâmite originário falhou."
+
+
+async def retentar_etapa_stream(paj_norm: str, etapa: str) -> AsyncIterator[dict]:
+    """Retenta MANUALMENTE só a etapa de TRAMITAÇÃO ou CONCLUSÃO de um PAJ cujo último
+    processamento ficou parcial — usa os ids já conhecidos do último registro do
+    histórico (sem reanexar documentos, para não duplicar a movimentação quando só uma
+    etapa posterior falhou). Atualiza esse MESMO registro em vez de criar um novo.
+    `etapa`: "tram" (tramitação) ou "concl" (conclusão do trâmite originário). Retentar a
+    MOVIMENTAÇÃO não precisa desta rotina: nada foi anexado ainda, então o botão normal
+    "Anexar ao PAJ" (fluxo completo) já resolve sem risco de duplicar. Pedido do usuário,
+    2026-12-02, a partir do PAJ 04907."""
+    num = _norm_to_num(paj_norm)
+    rec = historico_sat.por_paj_norm(paj_norm)
+    if not rec:
+        d = f"Nenhum processamento anterior encontrado para {num} — nada a retentar."
+        yield _passo_ev("Localização do histórico", False, d)
+        yield {"done": True, "resultado": {"ok": False, "status": "falha", "detalhe": d}}
+        return
+    id_processo = rec.get("id_processo", "")
+    id_tramite = rec.get("id_tramite", "")
+    if not id_processo:
+        d = f"Registro de histórico de {num} sem id_processo — não é possível retentar."
+        yield _passo_ev("Localização do histórico", False, d)
+        yield {"done": True, "resultado": {"ok": False, "status": "falha", "detalhe": d}}
+        return
+    pajs = [{"id": id_processo, "numero": num}]
+    campos: dict[str, Any] = {}
+
+    if etapa == "tram":
+        grupo = rec.get("tram_caixa") or GRUPO_PADRAO
+        yield _ev("info", f"Retentando a tramitação para {grupo}...")
+        tr = await movtram.tramitar_paj(pajs, grupo=grupo, descricao=TRAM_DESCRICAO)
+        yield _passo_ev("Tramitação (retentativa manual)", tr.get("ok"), tr.get("detalhe", ""))
+        campos = {"tram_status": tr.get("status"), "tram_caixa": grupo, "tram_detalhe": tr.get("detalhe", "")}
+    elif etapa == "concl":
+        if not id_tramite:
+            d = f"PAJ {num} sem id_tramite registrado — não há trâmite originário para concluir."
+            yield _passo_ev("Conclusão do trâmite originário (retentativa manual)", False, d)
+            yield {"done": True, "resultado": {"ok": False, "status": "falha", "detalhe": d}}
+            return
+        yield _ev("info", "Retentando a conclusão do trâmite originário...")
+        cc = await movtram.concluir_paj([id_tramite], False)
+        yield _passo_ev("Conclusão do trâmite originário (retentativa manual)", cc.get("ok"), cc.get("detalhe", ""))
+        campos = {"concluido_status": cc.get("status"), "concluido_detalhe": cc.get("detalhe", "")}
+    else:
+        d = f"Etapa {etapa!r} desconhecida (use 'tram' ou 'concl')."
+        yield _passo_ev("Retentativa", False, d)
+        yield {"done": True, "resultado": {"ok": False, "status": "falha", "detalhe": d}}
+        return
+
+    log_novo = list(rec.get("log") or []) + [{
+        "ts": datetime.now().isoformat(timespec="seconds"),
+        "etapa": ("Tramitação" if etapa == "tram" else "Conclusão do trâmite originário") + " (retentativa manual)",
+        "ok": (campos.get("tram_status") in _ETAPA_OK["tram"] if etapa == "tram"
+               else campos.get("concluido_status") in _ETAPA_OK["concl"]),
+        "detalhe": campos.get("tram_detalhe" if etapa == "tram" else "concluido_detalhe", ""),
+    }]
+    status, detalhe = _status_geral_apos_retentativa(
+        rec.get("mov_status", ""), campos.get("tram_status", rec.get("tram_status", "")),
+        campos.get("concluido_status", rec.get("concluido_status", "")))
+    historico_sat.atualizar(rec["id"], {**campos, "status": status, "detalhe": detalhe, "log": log_novo})
+
+    if status == "concluido":
+        eh_manual = any(m.get("paj_norm") == paj_norm for m in _ler_pajs_manuais())
+        if eh_manual:
+            with __import__("contextlib").suppress(Exception):
+                del_paj_manual(paj_norm, apagar_arquivos=False, registrar_historico=False)
+        else:
+            cache_item = next((i for i in (_ULTIMA_SINCRONIZACAO.get("itens") or [])
+                               if i.get("paj_norm") == paj_norm), None)
+            if cache_item and cache_item.get("saiu_da_caixa"):
+                with __import__("contextlib").suppress(Exception):
+                    _remover_de_sincronizacao(paj_norm)
+
+    ok_etapa = (campos.get("tram_status") in _ETAPA_OK["tram"] if etapa == "tram"
+                else campos.get("concluido_status") in _ETAPA_OK["concl"])
+    yield {"done": True, "resultado": {"ok": ok_etapa, "status": status, "detalhe": detalhe}}
 
 
 async def anexar_mais_stream(

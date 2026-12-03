@@ -51,6 +51,16 @@
                     </button>
                     <span class="text-xs text-base-content/60" x-show="fila.rodando && fila.paj_atual"
                           x-text="'processando: ' + fila.paj_atual"></span>
+                    <button class="btn btn-sm btn-info" @click="anexarProntos()"
+                            x-show="pajsProntosParaAnexar().length > 0"
+                            :disabled="rodando || fila.rodando || filaAnexandoProntos"
+                            :title="(rodando || fila.rodando) ? 'Pare a fila automática ou feche a ação manual em curso antes'
+                                    : ('Anexa ao PAJ, um de cada vez, todos os ' + pajsProntosParaAnexar().length + ' PAJ(s) com status \'Pronto para anexar\'. Em caso de sucesso, cada um sai da fila.')">
+                        <span x-show="filaAnexandoProntos" class="loading loading-spinner loading-xs"></span>
+                        <span x-show="!filaAnexandoProntos" x-text="'Anexar prontos (' + pajsProntosParaAnexar().length + ')'"></span>
+                        <span x-show="filaAnexandoProntos"
+                              x-text="'Anexando ' + filaAnexarProgresso.feito + '/' + filaAnexarProgresso.total + '…'"></span>
+                    </button>
                 </div>
             </div>
             <div class="flex justify-center" x-show="fila.erro">
@@ -98,7 +108,20 @@
                             title="Clique para agrupar os PAJs pelo mesmo status (ordem crescente); clique de novo para voltar à ordem original">
                             Status <span x-show="filaOrdenarPorStatus">▲</span>
                         </th>
-                        <th>Ação</th></tr></thead>
+                        <th>Ação</th>
+                        <th class="text-center">
+                            <button type="button" class="btn btn-ghost btn-xs relative" @click="filaEtapasAbertas = !filaEtapasAbertas"
+                                    :title="(filaEtapasAbertas ? 'Ocultar' : 'Mostrar') + ' as colunas Movimentado/Tramitado/Concluído de cada PAJ — e retentar manualmente só a etapa que falhou'">
+                                <span x-text="filaEtapasAbertas ? '−' : '+'"></span>
+                                <span x-show="pajsComFalhaEtapa().length > 0"
+                                      class="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-error"
+                                      :title="pajsComFalhaEtapa().length + ' PAJ(s) com uma etapa (movimentação/tramitação/conclusão) que falhou'"></span>
+                            </button>
+                        </th>
+                        <th x-show="filaEtapasAbertas">Movimentado</th>
+                        <th x-show="filaEtapasAbertas">Tramitado</th>
+                        <th x-show="filaEtapasAbertas">Concluído</th>
+                        </tr></thead>
                     <template x-for="it in filaPendentesExibir()" :key="it.paj_norm">
                         <tbody>
                             <tr class="hover">
@@ -197,6 +220,38 @@
                                             title="Excluir este PAJ da lista e apagar os arquivos já baixados (ele não está mais na caixa de grupo)">
                                         <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                                             <path stroke-linecap="round" stroke-linejoin="round" d="M14.74 9l-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 01-2.244 2.077H8.084a2.25 2.25 0 01-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 00-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 013.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 00-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 00-7.5 0"></path>
+                                        </svg>
+                                    </button>
+                                </td>
+                                <td></td>
+                                <td x-show="filaEtapasAbertas" class="whitespace-nowrap">
+                                    <span class="badge badge-sm" :class="etapaBadgeClasse(it,'mov')" x-text="etapaBadgeTexto(it,'mov')"></span>
+                                    <button type="button" class="btn btn-ghost btn-xs p-1 h-auto min-h-0 align-middle"
+                                            x-show="etapaFalhou(it,'mov')" :disabled="rodando || fila.rodando"
+                                            @click="anexarFilaPaj(it)"
+                                            title="A movimentação falhou e nada foi anexado ainda — retentar com o fluxo completo (mesmo de 'Anexar ao PAJ')">
+                                        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                                            <path stroke-linecap="round" stroke-linejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99" />
+                                        </svg>
+                                    </button>
+                                </td>
+                                <td x-show="filaEtapasAbertas" class="whitespace-nowrap">
+                                    <span class="badge badge-sm" :class="etapaBadgeClasse(it,'tram')" x-text="etapaBadgeTexto(it,'tram')"></span>
+                                    <button type="button" class="btn btn-ghost btn-xs p-1 h-auto min-h-0 align-middle"
+                                            x-show="etapaFalhou(it,'tram')" :disabled="rodando || fila.rodando"
+                                            @click="retentarEtapa(it,'tram')" title="Retentar só a tramitação (sem reanexar documentos)">
+                                        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                                            <path stroke-linecap="round" stroke-linejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99" />
+                                        </svg>
+                                    </button>
+                                </td>
+                                <td x-show="filaEtapasAbertas" class="whitespace-nowrap">
+                                    <span class="badge badge-sm" :class="etapaBadgeClasse(it,'concl')" x-text="etapaBadgeTexto(it,'concl')"></span>
+                                    <button type="button" class="btn btn-ghost btn-xs p-1 h-auto min-h-0 align-middle"
+                                            x-show="etapaFalhou(it,'concl')" :disabled="rodando || fila.rodando"
+                                            @click="retentarEtapa(it,'concl')" title="Retentar só a conclusão do trâmite originário (sem reanexar documentos nem tramitar de novo)">
+                                        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                                            <path stroke-linecap="round" stroke-linejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99" />
                                         </svg>
                                     </button>
                                 </td>
@@ -615,11 +670,36 @@
     </div>
     </div>
 
-    <!-- Modal de progresso (SSE) -->
-    <div class="modal" :class="{'modal-open': sseAberto}">
-        <div class="modal-box max-w-[50vw]">
-            <h3 class="font-bold text-lg mb-2">Processamento <span x-text="sseStatus"></span></h3>
-            <div class="bg-base-300 rounded p-3 text-[11px] leading-[1.65] font-mono h-[340px] overflow-y-auto">
+    <!-- Painel de progresso (SSE) — flutuante no canto inferior direito. NÃO é um
+         modal: não tem backdrop, não bloqueia o resto da tela — o usuário continua
+         navegando/trabalhando em outros PAJs enquanto a rotina roda (pedido do
+         usuário, 2026-12-01). Minimizável: colapsa para uma barra fina, mantendo
+         status + os controles de encerrar/cancelar sempre acessíveis. -->
+    <div x-show="sseAberto" x-transition
+         class="fixed bottom-4 right-4 z-[60] bg-base-100 border border-base-300 rounded-lg shadow-2xl"
+         :class="sseMinimizado ? 'w-72' : 'w-[440px]'" style="display: none;">
+        <div class="flex items-center justify-between gap-2 px-3 py-2 cursor-pointer select-none"
+             :class="sseMinimizado ? '' : 'border-b border-base-300'"
+             @click="sseMinimizado = !sseMinimizado">
+            <div class="flex items-center gap-2 min-w-0">
+                <span x-show="rodando" class="loading loading-spinner loading-xs"></span>
+                <span class="font-semibold text-sm whitespace-nowrap">Processamento</span>
+                <span class="text-sm text-base-content/60 truncate" x-text="sseStatus"></span>
+            </div>
+            <div class="flex items-center gap-1 shrink-0">
+                <button type="button" class="btn btn-ghost btn-xs" x-show="rodando && sseMinimizado" :disabled="encerrando"
+                        @click.stop="encerrarFluxo()" title="Encerrar fluxo (mantém o que já foi baixado)">
+                    <span x-show="encerrando" class="loading loading-spinner loading-xs"></span>
+                    <span x-show="!encerrando">■</span>
+                </button>
+                <button type="button" class="btn btn-ghost btn-xs btn-square"
+                        @click.stop="sseMinimizado = !sseMinimizado" :title="sseMinimizado ? 'Expandir' : 'Minimizar'">
+                    <span x-text="sseMinimizado ? '▢' : '—'"></span>
+                </button>
+            </div>
+        </div>
+        <div x-show="!sseMinimizado">
+            <div class="bg-base-300 p-3 text-[11px] leading-[1.65] font-mono h-[260px] overflow-y-auto">
                 <template x-for="(l, i) in sseLog" :key="i">
                     <div :class="{
                         'text-success': l.level==='ok', 'text-error': l.level==='erro',
@@ -627,15 +707,15 @@
                         'text-primary font-semibold': l.level==='novo'}" x-text="l.msg"></div>
                 </template>
             </div>
-            <div class="modal-action">
-                <button class="btn btn-warning btn-outline" x-show="rodando" :disabled="encerrando"
+            <div class="flex items-center justify-end gap-2 px-3 py-2 border-t border-base-300">
+                <button class="btn btn-warning btn-outline btn-sm" x-show="rodando" :disabled="encerrando"
                         @click="encerrarFluxo()" title="Encerra a rotina com segurança MANTENDO o que já foi baixado (diferente de 'Cancelar download', que só fecha a tela sem avisar o backend)">
                     <span x-show="encerrando" class="loading loading-spinner loading-xs"></span>
                     <span x-text="encerrando ? 'Encerrando…' : 'Encerrar fluxo'"></span>
                 </button>
-                <button class="btn btn-error btn-outline" x-show="rodando && sseTipo==='download'"
+                <button class="btn btn-error btn-outline btn-sm" x-show="rodando && sseTipo==='download'"
                         @click="cancelarDownload()">Cancelar download</button>
-                <button class="btn" @click="sseFechar()" :disabled="!sseFechavel">Fechar</button>
+                <button class="btn btn-sm" @click="sseFechar()" :disabled="!sseFechavel">Fechar</button>
             </div>
         </div>
     </div>
@@ -779,7 +859,13 @@
                         </div>
                         <template x-for="cl in sec.grupos" :key="sec.escopo + '#' + cl.grupo">
                             <div class="mb-1">
-                                <div class="text-xs font-semibold text-base-content/60 mb-0.5 pl-1" x-text="cl.grupo"></div>
+                                <div class="flex items-center gap-2 mb-0.5 pl-1">
+                                    <span class="text-xs font-semibold text-base-content/60" x-text="cl.grupo"></span>
+                                    <button type="button" class="text-[10px] text-base-content/40 hover:text-base-content/70 hover:underline"
+                                            @click="bmMarcarGrupo(sec.escopo, cl, true)">marcar todos</button>
+                                    <button type="button" class="text-[10px] text-base-content/40 hover:text-base-content/70 hover:underline"
+                                            @click="bmMarcarGrupo(sec.escopo, cl, false)">nenhum</button>
+                                </div>
                                 <template x-for="(row, ri) in cl.rows" :key="sec.escopo + '#' + cl.grupo + '#' + ri + '#' + row.alvo">
                                     <label class="flex items-center gap-2 text-sm py-0.5 pl-1"
                                            :class="row.ja_baixado ? 'opacity-60' : 'cursor-pointer'">
@@ -1073,6 +1159,7 @@ function satPage() {
         manualPaj: '', addingManual: false, manualMsg: '', manualMsgErro: false,
         carregando: false, carregandoGrupos: false, rodando: false,
         sseAberto: false, sseLog: [], sseStatus: '', sseFechavel: false, _es: null, sseTipo: '',
+        sseMinimizado: false,
         encerrando: false,
         logAberto: false, logAtual: [],
         sessaoOk: false, sessaoBusy: false, sessaoMsg: '', naoLogadoModal: false,
@@ -1092,6 +1179,8 @@ function satPage() {
         fila: { rodando: false, paj_atual: '', processados: [], log: [], erro: '' },
         filaBusy: false, filaIniciando: false, filaLogAberto: false, filaPendentesCount: null, filaPendentes: [], filaSincEm: '', filaSincOk: false, _filaSincOkT: null, _filaPollTimer: null,
         filaCaixaAtual: '',
+        filaAnexandoProntos: false, filaAnexarProgresso: { feito: 0, total: 0, falhas: 0 },
+        filaEtapasAbertas: false,
 
         async init() {
             // "Encerrar fluxo": quando a rotina termina após o pedido, fecha a tela sozinha.
@@ -1303,7 +1392,7 @@ function satPage() {
             if (window.garantirCofre && !(await window.garantirCofre())) return;
             return new Promise((resolve) => {
                 this.rodando = true; this.sseTipo = 'processar';
-                this.sseLog = []; this.sseStatus = '— anexando ao PAJ'; this.sseFechavel = false; this.sseAberto = true;
+                this.sseLog = []; this.sseStatus = '— anexando ao PAJ'; this.sseFechavel = false; this.sseAberto = true; this.sseMinimizado = false;
                 const url = `/api/sat/${encodeURIComponent(it.paj_norm)}/processar`
                     + `?grupo=${encodeURIComponent(this.padrao)}&manual=0`;
                 const es = new EventSource(url); this._es = es;
@@ -1325,11 +1414,125 @@ function satPage() {
                 };
             });
         },
-        async sincronizarCaixa() {
+        // Seção retrátil "etapas" da Fila Automática — mostra, por PAJ, o resultado do
+        // ÚLTIMO processamento em cada etapa (movimentação/tramitação/conclusão do
+        // trâmite originário) e permite retentar manualmente só a que falhou, sem
+        // reanexar documentos. Pedido do usuário, 2026-12-02, a partir do PAJ 04907
+        // (movimentou e tramitou certo, só a conclusão falhou).
+        pajsComFalhaEtapa() {
+            return this.filaPendentes.filter((it) => it.tem_falha_etapa);
+        },
+        _etapaDe(it, chave) {
+            return (it.ultima_tentativa && it.ultima_tentativa.etapas && it.ultima_tentativa.etapas[chave]) || null;
+        },
+        etapaFalhou(it, chave) {
+            const e = this._etapaDe(it, chave);
+            return !!e && e.ok === false;
+        },
+        etapaBadgeClasse(it, chave) {
+            const e = this._etapaDe(it, chave);
+            if (!e || e.ok === null || e.ok === undefined) return 'badge-ghost';
+            return e.ok ? 'badge-ocre' : 'badge-error';
+        },
+        etapaBadgeTexto(it, chave) {
+            const e = this._etapaDe(it, chave);
+            if (!e || !e.status) return '—';
+            const s = e.status;
+            if (chave === 'mov') return s === 'movimentado' ? 'Sim' : (s === 'falha' ? 'Falhou' : s);
+            if (chave === 'tram') return s === 'tramitado' ? (e.caixa || 'Sim')
+                : (s === 'nao_tramitado' ? 'Não tramitado' : (s === 'falha' ? 'Falhou' : s));
+            return s === 'concluido' ? 'Sim' : (s === 'nao_aplicavel' ? 'N/A'
+                : (s === 'ja_ausente' ? 'já estava fora' : (s === 'falha' ? 'Falhou' : s)));
+        },
+        async retentarEtapa(it, etapa) {
+            if (this.rodando || this.fila.rodando) return;
+            if (window.garantirCofre && !(await window.garantirCofre())) return;
+            return new Promise((resolve) => {
+                this.rodando = true; this.sseTipo = 'processar';
+                this.sseLog = []; this.sseStatus = '— retentando etapa'; this.sseFechavel = false; this.sseAberto = true; this.sseMinimizado = false;
+                const url = `/api/sat/${encodeURIComponent(it.paj_norm)}/retentar-etapa?etapa=${encodeURIComponent(etapa)}`;
+                const es = new EventSource(url); this._es = es;
+                es.addEventListener('log', (ev) => {
+                    try { this.sseLog.push(JSON.parse(ev.data)); } catch (e) {}
+                });
+                es.addEventListener('done', (ev) => {
+                    let res = {}; try { res = JSON.parse(ev.data); } catch (e) {}
+                    this.sseStatus = res.ok ? '— concluído ✓' : '— com falha ✕';
+                    this.sseFechavel = true; this.rodando = false;
+                    es.close(); this._es = null;
+                    this.carregarHistorico();
+                    this.sincronizarCaixa();
+                    resolve(res);
+                });
+                es.onerror = () => {
+                    this.sseStatus = '— erro de conexão'; this.sseFechavel = true; this.rodando = false;
+                    es.close(); this._es = null; resolve({ok: false});
+                };
+            });
+        },
+        // PAJs com o badge exato "Pronto para anexar" (documentos já baixados, sem falha,
+        // ainda na caixa, sem múltiplos requerimentos pendentes de revisão) — candidatos ao
+        // botão "Anexar prontos". Pedido do usuário, 2026-12-02.
+        pajsProntosParaAnexar() {
+            return this.filaPendentes.filter((it) => this.filaStatus(it).text === 'Pronto para anexar');
+        },
+        // Anexa ao PAJ, em fila (um de cada vez — o painel só controla uma sessão do
+        // SISDPU), todos os PAJs atualmente "Pronto para anexar". Reusa anexarFilaPaj()
+        // (mesma rotina do botão individual "Anexar ao PAJ", com o mesmo log SSE por PAJ).
+        // Os que tiverem sucesso somem da lista sozinhos (sincronizarCaixa(), já chamada ao
+        // fim de cada anexarFilaPaj(), já não traz mais o PAJ concluído) — pedido do
+        // usuário, 2026-12-02.
+        async anexarProntos() {
+            if (this.rodando || this.fila.rodando || this.filaAnexandoProntos) return;
+            const alvo = this.pajsProntosParaAnexar();
+            if (!alvo.length) return;
+            const ok = await confirmarModal({
+                titulo: 'Anexar todos os PAJs prontos?',
+                mensagem: `Isto vai anexar ao PAJ (movimentar/tramitar/concluir no SISDPU), um de cada vez, `
+                    + `os ${alvo.length} PAJ(s) atualmente com status "Pronto para anexar". Pode levar vários `
+                    + `minutos. Os que tiverem sucesso saem da fila sozinhos. Continuar?`,
+                confirmar: 'Sim, anexar todos',
+            });
+            if (!ok) return;
+            if (window.garantirCofre && !(await window.garantirCofre())) return;
+            this.filaAnexandoProntos = true;
+            this.filaAnexarProgresso = { feito: 0, total: alvo.length, falhas: 0 };
+            for (const it of alvo) {
+                // confere de novo (o estado pode ter mudado entre o clique e a vez deste
+                // PAJ — ex.: alguém excluiu, ou já não está mais "pronto").
+                const atual = this.filaPendentes.find((p) => p.paj_norm === it.paj_norm);
+                if (!atual || this.filaStatus(atual).text !== 'Pronto para anexar') {
+                    this.filaAnexarProgresso.feito++;
+                    continue;
+                }
+                const res = await this.anexarFilaPaj(atual);
+                this.filaAnexarProgresso.feito++;
+                if (!res || !res.ok) this.filaAnexarProgresso.falhas++;
+            }
+            this.filaAnexandoProntos = false;
+            const { total, falhas } = this.filaAnexarProgresso;
+            if (falhas) {
+                alert(`Anexação em lote concluída: ${total - falhas} de ${total} PAJ(s) anexado(s) com sucesso. `
+                    + `${falhas} falharam — revise o status na tabela.`);
+            }
+        },
+        async sincronizarCaixa(_retentativaSilenciosa) {
             this.filaBusy = true;
             try {
                 const j = await (await fetch('/api/sat/pendentes')).json();
                 if (!j.ok) {
+                    // Falha TRANSITÓRIA conhecida (a página do SISDPU navegava por outra
+                    // ação ao mesmo tempo — ex.: "Anexar prontos"/"Anexar ao PAJ" processando
+                    // o próximo PAJ nesse exato instante): já é esperada, se resolve sozinha
+                    // em segundos, e não é relevante para o usuário ver — só tenta de novo
+                    // em silêncio (sem mexer no spinner nem no erro na tela). Só aparece o
+                    // erro se a retentativa também falhar (algo realmente persistente).
+                    // Pedido do usuário, 2026-12-02.
+                    const transitoria = (j.detalhe || '').startsWith('Falha temporária ao ler a caixa no SISDPU');
+                    if (transitoria && !_retentativaSilenciosa) {
+                        setTimeout(() => this.sincronizarCaixa(true), 4000);
+                        return;
+                    }
                     // Falha ao ler a caixa de grupo (ex.: conflito de sessão no SISDPU) —
                     // NÃO substitui a tabela já sincronizada por uma lista incompleta ou
                     // vazia: só avisa. A tabela anterior (a última leitura boa) continua
@@ -1438,7 +1641,7 @@ function satPage() {
             const cpf = this.instCpf, nome = this.instNome;
             this.rodando = true; this.sseTipo = 'download';
             this.sseLog = []; this.sseStatus = '— baixando docs do instituidor';
-            this.sseFechavel = false; this.sseAberto = true;
+            this.sseFechavel = false; this.sseAberto = true; this.sseMinimizado = false;
             const delay = Math.max(0, Number(this.tempoEntre) || 0);
             const delayMax = Math.max(delay, Number(this.tempoEntreMax) || 0);
             const bloqueio = Math.max(0, Number(this.esperaBloqueio) || 0);
@@ -1542,7 +1745,7 @@ function satPage() {
             if (!r || this.amSel.length === 0) return;
             this.amModal = false;
             this.rodando = true; this.sseTipo = 'processar';
-            this.sseLog = []; this.sseStatus = '— anexando (complementar)'; this.sseFechavel = false; this.sseAberto = true;
+            this.sseLog = []; this.sseStatus = '— anexando (complementar)'; this.sseFechavel = false; this.sseAberto = true; this.sseMinimizado = false;
             const nomes = this.amSel.join('|');
             const url = `/api/sat/${encodeURIComponent(r.paj_norm)}/anexar-mais`
                 + `?rec=${encodeURIComponent(r.id || '')}&id=${encodeURIComponent(r.id_processo || '')}`
@@ -1573,11 +1776,13 @@ function satPage() {
         },
         _montarBmLista(itens, tipos) {
             const grupos = []; tipos.forEach(t => { if (!grupos.includes(t.grupo)) grupos.push(t.grupo); });
-            // Oculta só o que não faz sentido rebaixar: sem_dados (SAT sem documento) e
-            // descartado (subtarefa/duplicata). Todo o resto aparece — inclusive o que foi
-            // dispensado pela pretensão/filtro — sempre com o checkbox LIVRE (nenhum item
-            // ainda não baixado fica travado; ver `baixarMais`).
-            const vis = itens.filter(it => !['sem_dados', 'descartado'].includes(it.status));
+            // Oculta só "descartado" (subtarefa/duplicata) — não faz sentido listar 2x.
+            // "sem_dados" (SAT consultado e sem documento) FICA na lista — é a prova de
+            // que aquele tipo foi consultado, não só "sumiu" (pedido do usuário,
+            // 2026-11-30). Todo o resto aparece — inclusive o que foi dispensado pela
+            // pretensão/filtro — sempre com o checkbox LIVRE (nenhum item ainda não
+            // baixado fica travado; ver `baixarMais`).
+            const vis = itens.filter(it => it.status !== 'descartado');
             const out = [];
             grupos.forEach(g => {
                 const rows = [];
@@ -1640,6 +1845,17 @@ function satPage() {
                 (porEscopo[sc] || porEscopo.assistido).push(alvo);
             });
             return porEscopo;
+        },
+        // Marca/desmarca de uma vez todos os itens AINDA NÃO BAIXADOS de um grupo (ex.:
+        // "Processos Administrativos - Tarefas PAT", que pode ter dezenas de linhas) —
+        // pedido do usuário, 2026-11-30.
+        bmMarcarGrupo(escopo, cl, marcar) {
+            const valores = cl.rows.filter(r => !r.ja_baixado).map(r => escopo + '::' + r.alvo);
+            if (marcar) {
+                valores.forEach(v => { if (!this.bmSel.includes(v)) this.bmSel.push(v); });
+            } else {
+                this.bmSel = this.bmSel.filter(v => !valores.includes(v));
+            }
         },
         // Atualiza, no lugar, os campos recalculados localmente (tem_falha, extras_falha,
         // tem_log, n_arquivos, n_instituidor, levantamento_em...) da linha de um PAJ já
@@ -1721,7 +1937,7 @@ function satPage() {
                 return;
             }
             this.rodando = true; this.sseTipo = 'download';
-            this.sseLog = []; this.sseStatus = '— baixando (complementar)'; this.sseFechavel = false; this.sseAberto = true;
+            this.sseLog = []; this.sseStatus = '— baixando (complementar)'; this.sseFechavel = false; this.sseAberto = true; this.sseMinimizado = false;
             const ondeAnexar = this.bmModo === 'pendente' ? 'Anexar ao PAJ' : 'Anexar Mais';
             let algo = false;
             try {
@@ -2102,7 +2318,7 @@ function satPage() {
             }
             return new Promise((resolve) => {
                 this.rodando = true; this.sseTipo = 'download';
-                this.sseLog = []; this.sseStatus = '— baixando do SAT'; this.sseFechavel = false; this.sseAberto = true;
+                this.sseLog = []; this.sseStatus = '— baixando do SAT'; this.sseFechavel = false; this.sseAberto = true; this.sseMinimizado = false;
                 const delay = Math.max(0, Number(this.tempoEntre) || 0);
                 const delayMax = Math.max(delay, Number(this.tempoEntreMax) || 0);
                 const bloqueio = Math.max(0, Number(this.esperaBloqueio) || 0);
@@ -2145,7 +2361,7 @@ function satPage() {
             if (!this.sessaoOk) { this.naoLogadoModal = true; return; }
             return new Promise((resolve) => {
                 this.rodando = true; this.sseTipo = 'download';
-                this.sseLog = []; this.sseStatus = '— levantando no SAT (sem baixar)'; this.sseFechavel = false; this.sseAberto = true;
+                this.sseLog = []; this.sseStatus = '— levantando no SAT (sem baixar)'; this.sseFechavel = false; this.sseAberto = true; this.sseMinimizado = false;
                 const delay = Math.max(0, Number(this.tempoEntre) || 0);
                 const delayMax = Math.max(delay, Number(this.tempoEntreMax) || 0);
                 const bloqueio = Math.max(0, Number(this.esperaBloqueio) || 0);
@@ -2174,7 +2390,7 @@ function satPage() {
             if (window.garantirCofre && !(await window.garantirCofre())) return;
             return new Promise((resolve) => {
                 this.rodando = true; this.sseTipo = 'processar';
-                this.sseLog = []; this.sseStatus = '— em andamento'; this.sseFechavel = false; this.sseAberto = true;
+                this.sseLog = []; this.sseStatus = '— em andamento'; this.sseFechavel = false; this.sseAberto = true; this.sseMinimizado = false;
                 const url = `/api/sat/${encodeURIComponent(p.paj_norm)}/processar`
                     + `?grupo=${encodeURIComponent(this.grupoSel)}`
                     + `&prazo=${this.comPrazo ? (this.prazoDias || 0) : 0}`;

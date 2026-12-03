@@ -88,6 +88,16 @@ def por_id_tramite(id_tramite: str) -> dict | None:
     return None
 
 
+def por_paj_norm(paj_norm: str) -> dict | None:
+    """Último registro (mais recente, de QUALQUER status) de um PAJ — usado para saber
+    quais etapas (movimentação/tramitação/conclusão) já foram tentadas e com que
+    resultado, e para retentativas manuais de uma etapa específica que falhou."""
+    for r in listar():
+        if str(r.get("paj_norm") or "") == str(paj_norm):
+            return r
+    return None
+
+
 def remover_por_paj(paj_norm: str) -> int:
     """Remove todos os registros de histórico de um PAJ. Retorna quantos foram removidos."""
     if not _ARQ.exists():

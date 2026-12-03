@@ -1019,10 +1019,72 @@ def _achar_especie(row: str) -> str:
     return max(cand, key=len) if cand else ""
 
 
+# Clica um botão/link pelo texto (igual ou "contém", já normalizado) na página TOPO
+# (fora do iframe do reCAPTCHA — usado só para o "Enviar" da tela "Verificação Pessoal").
+_JS_BTN_TEXTO = r"""(label)=>{
+  const norm=s=>(s||'').normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/\s+/g,' ').trim().toLowerCase();
+  const alvo=norm(label);
+  const els=[...document.querySelectorAll('button,a,input[type=submit],input[type=button]')]
+    .filter(el=>el.offsetParent!==null);
+  let el=els.find(e=>norm((e.innerText||'')+' '+(e.value||''))===alvo);
+  if(!el) el=els.find(e=>norm((e.innerText||'')+' '+(e.value||'')).includes(alvo));
+  if(el){el.click(); return true;}
+  return false;
+}"""
+
+
+async def _tentar_captcha_simples(nova) -> bool:
+    """Tenta vencer sozinho a tela "Verificação Pessoal" do SAT (reCAPTCHA v2 "Não
+    sou um robô" simples) que às vezes aparece na aba do PDF em vez do documento,
+    SEM gastar o CapSolver: clica a caixa de seleção e, só quando o reCAPTCHA a
+    aceita sozinho (sem pedir desafio de imagens), clica "Enviar" e segue. Se a
+    caixa não marcar sozinha (ou seja, o reCAPTCHA exigiu um desafio de imagens),
+    desiste IMEDIATAMENTE sem mexer em mais nada — fica para a resolução manual na
+    janela (ou o CAPTCHA automático do CapSolver, se ligado), que são os únicos
+    capazes de resolver desafios com imagens. Retorna True se concluiu e seguiu
+    adiante (a aba deve então mostrar o PDF); False se não havia essa tela, ou se
+    desistiu por exigir imagens."""
+    anchor = None
+    for _ in range(6):  # ~3 s à espera do iframe do reCAPTCHA (se houver)
+        for f in nova.frames:
+            if "recaptcha" in f.url and "/anchor" in f.url:
+                anchor = f
+                break
+        if anchor:
+            break
+        await nova.wait_for_timeout(500)
+    if not anchor:
+        return False  # não é a tela de verificação — nada a fazer
+    checkbox = anchor.locator("#recaptcha-anchor")
+    if await checkbox.count() == 0:
+        return False
+    try:
+        if (await checkbox.get_attribute("aria-checked")) != "true":
+            await checkbox.click(timeout=5000)
+            for _ in range(6):  # ~3 s esperando o veredito do reCAPTCHA
+                await nova.wait_for_timeout(500)
+                if (await checkbox.get_attribute("aria-checked")) == "true":
+                    break
+        if (await checkbox.get_attribute("aria-checked")) != "true":
+            _log.info("sat captcha simples: exigiu desafio de imagens — deixando para resolução manual")
+            return False
+    except Exception as e:  # noqa: BLE001
+        _log.info("sat captcha simples: falhou (%r) — deixando para resolução manual", e)
+        return False
+    if not await nova.evaluate(_JS_BTN_TEXTO, "enviar"):
+        return False
+    _log.info("sat captcha simples: caixa marcada sozinha e 'Enviar' clicado automaticamente")
+    with contextlib.suppress(Exception):
+        await nova.wait_for_load_state("domcontentloaded", timeout=15000)
+    return True
+
+
 async def _baixar_aba(ctx, nova, caminho: str) -> bool:
     """Carrega a aba do visualizador, baixa os bytes do PDF e fecha a aba."""
     with contextlib.suppress(Exception):
         await nova.wait_for_load_state("domcontentloaded", timeout=15000)
+    with contextlib.suppress(Exception):
+        await _tentar_captcha_simples(nova)
     ok = await _baixar_pdf(ctx, _pdf_url(nova.url), caminho)
     with contextlib.suppress(Exception):
         await nova.close()

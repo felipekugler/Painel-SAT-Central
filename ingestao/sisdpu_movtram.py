@@ -37,6 +37,8 @@ _MOV_FORM = "formHonorario"
 _TRAM_FORM = "form_tramite"
 _TIPOS_ANEXO_OK = {"doc", "docx", "odt", "png", "jpg", "jpeg", "gif", "pdf"}
 _MSG_CONFLITO_SESSAO = "Conflito de sessão do SISDPU — feche a outra sessão e tente de novo."
+_MSG_FALHA_NAVEGACAO_CAIXA = ("Falha temporária ao ler a caixa no SISDPU (a página pode ter "
+                              "navegado no meio da leitura) — clique em \"Sincronizar caixa\" de novo.")
 
 
 # ---------------------------------------------------------------------------
@@ -498,26 +500,56 @@ async def listar_caixa_grupo(nome_grupo: str = CAIXA_GRUPO_SEED, enriquecer: boo
         # dispara um postback) — descarta essa leitura e relê do zero, em vez de confiar
         # num DOM que pode estar incompleto (ex.: a tabela "sumindo" PAJs sem erro nenhum).
         for tentativa in range(2):
-            await page.goto(f"{SISDPU_URL}/pages/caixaentrada/caixaEntrada.xhtml",
-                            wait_until="domcontentloaded", timeout=30000)
-            await _wait_pf_ajax(page, timeout=10000)
-            await page.wait_for_timeout(800)
-            ok_conflito, havia_conflito = await _resolver_conflito_login2(page)
-            if not ok_conflito:
-                return {"ok": False, "detalhe": _MSG_CONFLITO_SESSAO, "encontrado": False,
-                        "grupos_disponiveis": [], "itens": []}
-            await page.evaluate(_JS_ATIVA_ABA_GRUPO)
-            await _wait_pf_ajax(page, timeout=10000)
-            await page.wait_for_timeout(1200)
+            try:
+                await page.goto(f"{SISDPU_URL}/pages/caixaentrada/caixaEntrada.xhtml",
+                                wait_until="domcontentloaded", timeout=30000)
+                await _wait_pf_ajax(page, timeout=10000)
+                await page.wait_for_timeout(800)
+                ok_conflito, havia_conflito = await _resolver_conflito_login2(page)
+                if not ok_conflito:
+                    return {"ok": False, "detalhe": _MSG_CONFLITO_SESSAO, "encontrado": False,
+                            "grupos_disponiveis": [], "itens": []}
+                await page.evaluate(_JS_ATIVA_ABA_GRUPO)
+                await _wait_pf_ajax(page, timeout=10000)
+                # Espera ATIVA por pelo menos 1 tabela de caixa de grupo renderizar (até ~6s),
+                # em vez do pause FIXO de 1200ms de antes: um SISDPU mais lento no instante do
+                # clique podia terminar o AJAX só depois do pause fixo, e a leitura corria vazia
+                # (0 grupo(s) descoberto(s)) mesmo sem nenhum erro — causa do "sincronização não
+                # está funcionando direito" relatado pelo usuário (2026-12-02).
+                for _ in range(12):
+                    tem_tabela = await page.evaluate(
+                        "() => document.querySelectorAll('.ui-datatable-header').length > 0")
+                    if tem_tabela:
+                        break
+                    await page.wait_for_timeout(500)
 
-            resultado = await _eval_seguro(page, _JS_CAIXA_GRUPO, nome_grupo or CAIXA_GRUPO_SEED)
-            resultado = resultado or {}
-            itens = resultado.get("itens", []) or []
-            grupos = resultado.get("grupos_disponiveis", []) or []
-            encontrado = bool(resultado.get("encontrado"))
-            if not havia_conflito or tentativa == 1:
-                break
-            _log.info("listar_caixa_grupo: houve conflito de sessão durante a leitura — relendo do zero.")
+                resultado = await _eval_seguro(page, _JS_CAIXA_GRUPO, nome_grupo or CAIXA_GRUPO_SEED)
+                resultado = resultado or {}
+                itens = resultado.get("itens", []) or []
+                grupos = resultado.get("grupos_disponiveis", []) or []
+                encontrado = bool(resultado.get("encontrado"))
+                # ZERO grupos descobertos (nem a caixa de grupo, nem nenhuma outra) é, na
+                # prática, sempre um soluço de carregamento — o usuário sempre tem ao menos uma
+                # caixa de grupo configurada — então vale relê do zero também nesse caso, não só
+                # no conflito de sessão (mesmo motivo do "sincronização não está funcionando
+                # direito", 2026-12-02).
+                zero_grupos = not grupos
+                if (not havia_conflito and not zero_grupos) or tentativa == 1:
+                    break
+                motivo = ("conflito de sessão" if havia_conflito
+                          else "0 grupo(s) descoberto(s) — provável soluço de carregamento")
+                _log.info("listar_caixa_grupo: %s durante a leitura — relendo do zero.", motivo)
+            except Exception as e:  # noqa: BLE001 — ex.: net::ERR_ABORTED (navegação concorrente,
+                # mesmo soluço já tratado em detalhes_paj): antes, essa exceção escapava do loop
+                # de retry NA HORA — sem 2ª tentativa — e só era pega genericamente pelo chamador
+                # (listar_pendentes), que desistia direto mostrando a mensagem de "Falha
+                # temporária..." sem relêr — relatado pelo usuário, 2026-12-03 (apareceu ao
+                # anexar PAJs).
+                _log.warning("listar_caixa_grupo, tentativa %d: %r", tentativa + 1, e)
+                if tentativa == 1:
+                    return {"ok": False, "detalhe": _MSG_FALHA_NAVEGACAO_CAIXA,
+                            "encontrado": False, "grupos_disponiveis": [], "itens": []}
+                await page.wait_for_timeout(800)
 
         if enriquecer:
             for it in itens:
@@ -564,27 +596,40 @@ _JS_DETALHE_PAJ = r"""() => {
 async def detalhes_paj(url_detalhe: str) -> dict:
     """Abre o detalhamento do PAJ (na MESMA sessão headless) e extrai
     {cpf, pretensao, assistido, narrativa}. Usado como FALLBACK quando o PAJ ainda não
-    foi sincronizado localmente (sem metadata.json). Retorna {} em falha/conflito."""
+    foi sincronizado localmente (sem metadata.json). Em falha/conflito retorna
+    {"erro": <msg>} (NUNCA {} puro) — o chamador usa isso para distinguir "falhou ao
+    ler" de "PAJ realmente sem CPF/assistido" e não cachear um resultado vazio como se
+    fosse sucesso.
+
+    Até 2 tentativas: um conflito de sessão concorrente no SISDPU (ex.: o Defensor com
+    o SISDPU aberto na própria janela ao mesmo tempo que o painel) pode abortar a
+    NAVEGAÇÃO em si (`page.goto` lança `net::ERR_ABORTED`) em vez de só deixar o diálogo
+    de conflito visível — antes isso caía direto no except-geral e desistia na hora,
+    devolvendo {} silenciosamente (a sincronização aparecia com alguns PAJs sem nome/CPF,
+    sem nenhum aviso — bug relatado pelo usuário, 2026-12-02)."""
     if not url_detalhe:
         return {}
     await _ensure_logged_in()
-    try:
-        async with _sc.PAGE_LOCK:  # page compartilhada — ver comentário em listar_caixa_grupo
-            page = await _get_page()
-            for tentativa in range(2):  # relê do zero se houve conflito — ver listar_caixa_grupo
+    ultimo_erro: Exception | None = None
+    async with _sc.PAGE_LOCK:  # page compartilhada — ver comentário em listar_caixa_grupo
+        page = await _get_page()
+        for tentativa in range(2):
+            try:
                 await page.goto(url_detalhe, wait_until="domcontentloaded", timeout=30000)
                 await _wait_pf_ajax(page, timeout=12000)
                 await page.wait_for_timeout(600)
                 ok_conflito, havia_conflito = await _resolver_conflito_login2(page)
                 if not ok_conflito:
-                    return {}
+                    return {"erro": _MSG_CONFLITO_SESSAO}
                 dados = await _eval_seguro(page, _JS_DETALHE_PAJ)
                 if not havia_conflito or tentativa == 1:
                     return dados if isinstance(dados, dict) else {}
-            return {}
-    except Exception as e:  # noqa: BLE001
-        _log.warning("detalhes_paj(%s): %r", url_detalhe, e)
-        return {}
+                _log.info("detalhes_paj: conflito de sessão durante a leitura — relendo do zero.")
+            except Exception as e:  # noqa: BLE001 — ex.: net::ERR_ABORTED (navegação concorrente)
+                ultimo_erro = e
+                _log.warning("detalhes_paj(%s), tentativa %d: %r", url_detalhe, tentativa + 1, e)
+                await page.wait_for_timeout(800)
+    return {"erro": str(ultimo_erro) if ultimo_erro else "Falha ao ler o detalhamento do PAJ."}
 
 
 # ---------------------------------------------------------------------------
@@ -609,76 +654,82 @@ async def movimentar_paj(
     _log.info("movimentar_paj(%s) fase=%r dry=%s", numeros, fase, dry_run)
 
     await _ensure_logged_in()
-    page = await _get_page()
-    url = (f"{SISDPU_URL}/pages/movimentacao/movimentaProcesso.xhtml"
-           f"?id={pajs[0]['id']}&caixaEntrada=false")
-    await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-    await _wait_pf_ajax(page)
-    await page.wait_for_timeout(400)
-    if not await _resolver_conflito_login(page):
-        return {"ok": False, "status": "falha", "detalhe": _MSG_CONFLITO_SESSAO}
+    # PAGE_LOCK: a page do SISDPU é compartilhada — ver comentário em listar_caixa_grupo.
+    # Sem o lock, uma leitura concorrente (ex.: "Sincronizar caixa" disparada em segundo
+    # plano logo após o PAJ anterior de "Anexar prontos") podia navegar a page NO MEIO
+    # desta movimentação e corromper o resultado (identificado 2026-12-02, a partir do
+    # PAJ 04907 — movimentou/tramitou certo, mas a conclusão do trâmite falhou por isso).
+    async with _sc.PAGE_LOCK:
+        page = await _get_page()
+        url = (f"{SISDPU_URL}/pages/movimentacao/movimentaProcesso.xhtml"
+               f"?id={pajs[0]['id']}&caixaEntrada=false")
+        await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        await _wait_pf_ajax(page)
+        await page.wait_for_timeout(400)
+        if not await _resolver_conflito_login(page):
+            return {"ok": False, "status": "falha", "detalhe": _MSG_CONFLITO_SESSAO}
 
-    for extra in pajs[1:]:
-        if extra.get("numero"):
-            await _adicionar_paj_por_numero(page, _MOV_FORM, f"{_MOV_FORM}:add", extra["numero"])
-    lista = await _ler_pajs_lista(page, f"{_MOV_FORM}:processosSelecionados_input")
-    faltando = [n for n in numeros if n and n not in lista]
-    if faltando:
-        return {"ok": False, "status": "falha",
-                "detalhe": (f"PAJ(s) não entraram na lista de movimentação: {faltando} "
-                            f"(lista={lista}). Possível restrição de unidade no bloco.")}
+        for extra in pajs[1:]:
+            if extra.get("numero"):
+                await _adicionar_paj_por_numero(page, _MOV_FORM, f"{_MOV_FORM}:add", extra["numero"])
+        lista = await _ler_pajs_lista(page, f"{_MOV_FORM}:processosSelecionados_input")
+        faltando = [n for n in numeros if n and n not in lista]
+        if faltando:
+            return {"ok": False, "status": "falha",
+                    "detalhe": (f"PAJ(s) não entraram na lista de movimentação: {faltando} "
+                                f"(lista={lista}). Possível restrição de unidade no bloco.")}
 
-    await page.evaluate(_JS_MARCAR_TODAS_FASES)
-    await _wait_pf_ajax(page)
-    await page.wait_for_timeout(700)
-    fr = await page.evaluate(_JS_SELECT_OPT, [f"{_MOV_FORM}:faseId", fase, False])
-    if not fr.get("ok"):
-        return {"ok": False, "status": "falha",
-                "detalhe": f"Fase {fase!r} não encontrada no SISDPU (opções={fr.get('opts')})."}
-    await _wait_pf_ajax(page)
-    await page.wait_for_timeout(900)
-    nfases = await page.eval_on_selector_all(
-        _sel(f"{_MOV_FORM}:dataTableFasesSelecionadas") + " tbody tr",
-        "els=>els.filter(e=>!/Nenhum registro/i.test(e.innerText)).length")
-    if not nfases:
-        return {"ok": False, "status": "falha", "detalhe": "Fase não foi adicionada à movimentação."}
+        await page.evaluate(_JS_MARCAR_TODAS_FASES)
+        await _wait_pf_ajax(page)
+        await page.wait_for_timeout(700)
+        fr = await page.evaluate(_JS_SELECT_OPT, [f"{_MOV_FORM}:faseId", fase, False])
+        if not fr.get("ok"):
+            return {"ok": False, "status": "falha",
+                    "detalhe": f"Fase {fase!r} não encontrada no SISDPU (opções={fr.get('opts')})."}
+        await _wait_pf_ajax(page)
+        await page.wait_for_timeout(900)
+        nfases = await page.eval_on_selector_all(
+            _sel(f"{_MOV_FORM}:dataTableFasesSelecionadas") + " tbody tr",
+            "els=>els.filter(e=>!/Nenhum registro/i.test(e.innerText)).length")
+        if not nfases:
+            return {"ok": False, "status": "falha", "detalhe": "Fase não foi adicionada à movimentação."}
 
-    await page.evaluate(_JS_SET_CKEDITOR,
-                        [descricao, f"{_MOV_FORM}:editorValue", f"{_MOV_FORM}_editorValue",
-                         bool(descricao_html)])
+        await page.evaluate(_JS_SET_CKEDITOR,
+                            [descricao, f"{_MOV_FORM}:editorValue", f"{_MOV_FORM}_editorValue",
+                             bool(descricao_html)])
 
-    anexados: list[str] = []
-    if anexos and not dry_run:
-        anexados = await _anexar_documentos_movimentacao(page, anexos, tipo_arquivo)
+        anexados: list[str] = []
+        if anexos and not dry_run:
+            anexados = await _anexar_documentos_movimentacao(page, anexos, tipo_arquivo)
 
-    if dry_run:
-        n_anexos = len([a for a in (anexos or []) if a])
-        return {"ok": True, "status": "dry_run",
-                "detalhe": f"[dry_run] Movimentaria {numeros} (fase {fase!r}, {n_anexos} anexo(s)).",
-                "pajs": numeros}
+        if dry_run:
+            n_anexos = len([a for a in (anexos or []) if a])
+            return {"ok": True, "status": "dry_run",
+                    "detalhe": f"[dry_run] Movimentaria {numeros} (fase {fase!r}, {n_anexos} anexo(s)).",
+                    "pajs": numeros}
 
-    with contextlib.suppress(Exception):
-        await page.get_by_role("button", name="Movimentar", exact=True).first.click()
-    await _wait_pf_ajax(page)
-    await page.wait_for_timeout(900)
-    body = await page.evaluate("()=>document.body.innerText||''")
-    ok = bool(re.search(r"gravad[oa] com sucesso", body, re.I))
-    for d in await _dialogos_visiveis(page):
-        if "tramitar" in _norm_nome(d.get("msg", "")).lower():
-            with contextlib.suppress(Exception):
-                await page.locator(_sel(f"{_MOV_FORM}:confirmDialogTramitacao") + ' button', has_text="Não").first.click()
-                await page.wait_for_timeout(600)
-            break
-    if not ok and "detalhamentoProcesso" in page.url:
-        ok = True
-    detalhe = "Movimentação registrada com sucesso." if ok else "Não confirmei a movimentação (sem growl de sucesso)."
-    if anexados:
-        detalhe += f" Anexos: {len(anexados)}."
-    mov_seq = await _ler_seq_mov(page, pajs[0]["id"]) if ok else None
-    if ok and mov_seq is not None:
-        detalhe += f" · Mov {mov_seq}"
-    return {"ok": ok, "status": "movimentado" if ok else "falha",
-            "detalhe": detalhe, "pajs": numeros, "anexos": anexados, "mov_seq": mov_seq}
+        with contextlib.suppress(Exception):
+            await page.get_by_role("button", name="Movimentar", exact=True).first.click()
+        await _wait_pf_ajax(page)
+        await page.wait_for_timeout(900)
+        body = await page.evaluate("()=>document.body.innerText||''")
+        ok = bool(re.search(r"gravad[oa] com sucesso", body, re.I))
+        for d in await _dialogos_visiveis(page):
+            if "tramitar" in _norm_nome(d.get("msg", "")).lower():
+                with contextlib.suppress(Exception):
+                    await page.locator(_sel(f"{_MOV_FORM}:confirmDialogTramitacao") + ' button', has_text="Não").first.click()
+                    await page.wait_for_timeout(600)
+                break
+        if not ok and "detalhamentoProcesso" in page.url:
+            ok = True
+        detalhe = "Movimentação registrada com sucesso." if ok else "Não confirmei a movimentação (sem growl de sucesso)."
+        if anexados:
+            detalhe += f" Anexos: {len(anexados)}."
+        mov_seq = await _ler_seq_mov(page, pajs[0]["id"]) if ok else None
+        if ok and mov_seq is not None:
+            detalhe += f" · Mov {mov_seq}"
+        return {"ok": ok, "status": "movimentado" if ok else "falha",
+                "detalhe": detalhe, "pajs": numeros, "anexos": anexados, "mov_seq": mov_seq}
 
 
 # ---------------------------------------------------------------------------
@@ -704,82 +755,84 @@ async def tramitar_paj(
     _log.info("tramitar_paj(%s) grupo=%r usuarios=%s dry=%s", numeros, grupo, usuarios, dry_run)
 
     await _ensure_logged_in()
-    page = await _get_page()
-    url = f"{SISDPU_URL}/pages/tramite/tramitaProcesso.xhtml?id={pajs[0]['id']}&idTramite=0"
-    await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-    await _wait_pf_ajax(page)
-    await page.wait_for_timeout(400)
-    if not await _resolver_conflito_login(page):
-        return {"ok": False, "status": "falha", "detalhe": _MSG_CONFLITO_SESSAO}
-
-    for extra in pajs[1:]:
-        if extra.get("numero"):
-            await _adicionar_paj_por_numero(page, _TRAM_FORM, f"{_TRAM_FORM}:Adicionar", extra["numero"])
-    lista = await _ler_pajs_lista(page, f"{_TRAM_FORM}:pajs_input")
-    faltando = [n for n in numeros if n and n not in lista]
-    if faltando:
-        return {"ok": False, "status": "falha",
-                "detalhe": (f"PAJ(s) não entraram na lista de tramitação: {faltando} (lista={lista}).")}
-
-    with contextlib.suppress(Exception):
-        await page.evaluate(r"""()=>{const r=document.querySelector('input[name="form_tramite:j_idt125"][value="1"]');
-            if(r&&!r.checked){const box=r.closest('.ui-radiobutton').querySelector('.ui-radiobutton-box'); box&&box.click();}}""")
+    # PAGE_LOCK: a page do SISDPU é compartilhada — ver comentário em listar_caixa_grupo.
+    async with _sc.PAGE_LOCK:
+        page = await _get_page()
+        url = f"{SISDPU_URL}/pages/tramite/tramitaProcesso.xhtml?id={pajs[0]['id']}&idTramite=0"
+        await page.goto(url, wait_until="domcontentloaded", timeout=30000)
         await _wait_pf_ajax(page)
+        await page.wait_for_timeout(400)
+        if not await _resolver_conflito_login(page):
+            return {"ok": False, "status": "falha", "detalhe": _MSG_CONFLITO_SESSAO}
 
-    destino = []
-    if grupo:
-        g = await page.evaluate(_JS_SELECT_OPT, [f"{_TRAM_FORM}:grupoDestinatarioLocal", grupo, False])
-        if not g.get("ok"):
+        for extra in pajs[1:]:
+            if extra.get("numero"):
+                await _adicionar_paj_por_numero(page, _TRAM_FORM, f"{_TRAM_FORM}:Adicionar", extra["numero"])
+        lista = await _ler_pajs_lista(page, f"{_TRAM_FORM}:pajs_input")
+        faltando = [n for n in numeros if n and n not in lista]
+        if faltando:
             return {"ok": False, "status": "falha",
-                    "detalhe": f"Grupo {grupo!r} não encontrado (opções={g.get('opts')})."}
-        destino.append(f"grupo {g['txt']!r}")
-        await _wait_pf_ajax(page)
-        await page.wait_for_timeout(500)
-    for nome in (usuarios or []):
+                    "detalhe": (f"PAJ(s) não entraram na lista de tramitação: {faltando} (lista={lista}).")}
+
         with contextlib.suppress(Exception):
-            item = page.locator(
-                _sel(f"{_TRAM_FORM}:pickList") + ' .ui-picklist-source li').filter(has_text=nome).first
-            await item.dblclick(timeout=5000)
+            await page.evaluate(r"""()=>{const r=document.querySelector('input[name="form_tramite:j_idt125"][value="1"]');
+                if(r&&!r.checked){const box=r.closest('.ui-radiobutton').querySelector('.ui-radiobutton-box'); box&&box.click();}}""")
             await _wait_pf_ajax(page)
-        destino.append(f"usuário {nome!r}")
 
-    if descricao:
-        with contextlib.suppress(Exception):
-            await page.fill(_sel(f"{_TRAM_FORM}:descTramite"), descricao)
-    if prazo_data:
-        with contextlib.suppress(Exception):
-            await page.fill(_sel(f"{_TRAM_FORM}:dataPrazo_input"), prazo_data)
-    if prazo_desc:
-        with contextlib.suppress(Exception):
-            await page.evaluate(r"""(txt)=>{const ta=[...document.querySelectorAll('textarea')].find(t=>t.getAttribute('maxlength')==='300');
-                if(ta){ta.value=txt; ta.dispatchEvent(new Event('input',{bubbles:true}));}}""", prazo_desc)
+        destino = []
+        if grupo:
+            g = await page.evaluate(_JS_SELECT_OPT, [f"{_TRAM_FORM}:grupoDestinatarioLocal", grupo, False])
+            if not g.get("ok"):
+                return {"ok": False, "status": "falha",
+                        "detalhe": f"Grupo {grupo!r} não encontrado (opções={g.get('opts')})."}
+            destino.append(f"grupo {g['txt']!r}")
+            await _wait_pf_ajax(page)
+            await page.wait_for_timeout(500)
+        for nome in (usuarios or []):
+            with contextlib.suppress(Exception):
+                item = page.locator(
+                    _sel(f"{_TRAM_FORM}:pickList") + ' .ui-picklist-source li').filter(has_text=nome).first
+                await item.dblclick(timeout=5000)
+                await _wait_pf_ajax(page)
+            destino.append(f"usuário {nome!r}")
 
-    if dry_run:
-        return {"ok": True, "status": "dry_run",
-                "detalhe": f"[dry_run] Tramitaria {numeros} → {', '.join(destino)}.", "pajs": numeros}
+        if descricao:
+            with contextlib.suppress(Exception):
+                await page.fill(_sel(f"{_TRAM_FORM}:descTramite"), descricao)
+        if prazo_data:
+            with contextlib.suppress(Exception):
+                await page.fill(_sel(f"{_TRAM_FORM}:dataPrazo_input"), prazo_data)
+        if prazo_desc:
+            with contextlib.suppress(Exception):
+                await page.evaluate(r"""(txt)=>{const ta=[...document.querySelectorAll('textarea')].find(t=>t.getAttribute('maxlength')==='300');
+                    if(ta){ta.value=txt; ta.dispatchEvent(new Event('input',{bubbles:true}));}}""", prazo_desc)
 
-    with contextlib.suppress(Exception):
-        await page.evaluate(
-            "()=>{window.onbeforeunload=null; try{PF('confirmationDialogTramitarProcessoJudicialWidget').show();}catch(e){}}")
-    await page.wait_for_timeout(700)
-    dlgs = await _dialogos_visiveis(page)
-    if not any("movimentar" in _norm_nome(d.get("msg", "")).lower() for d in dlgs):
+        if dry_run:
+            return {"ok": True, "status": "dry_run",
+                    "detalhe": f"[dry_run] Tramitaria {numeros} → {', '.join(destino)}.", "pajs": numeros}
+
         with contextlib.suppress(Exception):
-            await page.get_by_role("button", name="Tramitar", exact=True).first.click(timeout=5000)
+            await page.evaluate(
+                "()=>{window.onbeforeunload=null; try{PF('confirmationDialogTramitarProcessoJudicialWidget').show();}catch(e){}}")
         await page.wait_for_timeout(700)
         dlgs = await _dialogos_visiveis(page)
-    if not any("movimentar" in _norm_nome(d.get("msg", "")).lower() for d in dlgs):
-        _log.warning("tramitar_paj: diálogo não apareceu; dialogs=%s url=%s", dlgs, page.url)
-        return {"ok": False, "status": "falha", "detalhe": "Diálogo de confirmação da tramitação não apareceu."}
-    with contextlib.suppress(Exception):
-        await page.locator(_sel(f"{_TRAM_FORM}:NaoTramitarProcessoJudicial")).click(timeout=5000)
-    await _wait_pf_ajax(page)
-    await page.wait_for_timeout(1000)
-    body = await page.evaluate("()=>document.body.innerText||''")
-    ok = bool(re.search(r"tramitad[oa]s?.*sucesso", body, re.I)) or "historicoTramitacao" in page.url
-    detalhe = (f"Tramitação registrada para {', '.join(destino)}." if ok
-               else "Não confirmei a tramitação (sem growl de sucesso).")
-    return {"ok": ok, "status": "tramitado" if ok else "falha", "detalhe": detalhe, "pajs": numeros}
+        if not any("movimentar" in _norm_nome(d.get("msg", "")).lower() for d in dlgs):
+            with contextlib.suppress(Exception):
+                await page.get_by_role("button", name="Tramitar", exact=True).first.click(timeout=5000)
+            await page.wait_for_timeout(700)
+            dlgs = await _dialogos_visiveis(page)
+        if not any("movimentar" in _norm_nome(d.get("msg", "")).lower() for d in dlgs):
+            _log.warning("tramitar_paj: diálogo não apareceu; dialogs=%s url=%s", dlgs, page.url)
+            return {"ok": False, "status": "falha", "detalhe": "Diálogo de confirmação da tramitação não apareceu."}
+        with contextlib.suppress(Exception):
+            await page.locator(_sel(f"{_TRAM_FORM}:NaoTramitarProcessoJudicial")).click(timeout=5000)
+        await _wait_pf_ajax(page)
+        await page.wait_for_timeout(1000)
+        body = await page.evaluate("()=>document.body.innerText||''")
+        ok = bool(re.search(r"tramitad[oa]s?.*sucesso", body, re.I)) or "historicoTramitacao" in page.url
+        detalhe = (f"Tramitação registrada para {', '.join(destino)}." if ok
+                   else "Não confirmei a tramitação (sem growl de sucesso).")
+        return {"ok": ok, "status": "tramitado" if ok else "falha", "detalhe": detalhe, "pajs": numeros}
 
 
 # ---------------------------------------------------------------------------
@@ -807,78 +860,84 @@ async def concluir_paj(id_tramites: list[str], dry_run: bool = False) -> dict:
                 "detalhe": f"[dry_run] Admitiria+concluiria os trâmites {ids}.", "resultados": res}
 
     await _ensure_logged_in()
-    page = await _get_page()
     cx_url = f"{SISDPU_URL}/pages/caixaentrada/caixaEntrada.xhtml"
 
-    await page.goto(cx_url, wait_until="domcontentloaded", timeout=30000)
-    await _wait_pf_ajax(page); await page.wait_for_timeout(600)
-    if not await _resolver_conflito_login(page):
-        return {"ok": False, "status": "falha", "detalhe": _MSG_CONFLITO_SESSAO, "resultados": res}
-    await page.evaluate(_JS_ATIVA_ABA_GRUPO)
-    await _wait_pf_ajax(page); await page.wait_for_timeout(900)
-    visto: dict[str, bool] = {i: False for i in ids}
-    for i in ids:
-        try:
-            if await page.evaluate(_JS_TRAMITE_NO_GRUPO, i):
-                visto[i] = True
-                if await page.evaluate(_JS_ADMITIR_TRAMITE, i):
-                    await _wait_pf_ajax(page, timeout=15000); await page.wait_for_timeout(800)
-                    res[i]["admitido"] = True
+    # PAGE_LOCK: a page do SISDPU é compartilhada — ver comentário em listar_caixa_grupo.
+    # ESSA função é a mais sensível a essa corrida: faz 3 idas e voltas à mesma página ao
+    # longo de vários segundos, lendo/clicando em checkboxes — uma navegação concorrente
+    # no meio podia corromper a verificação final e reportar "0/N concluído(s)" mesmo com
+    # tudo certo (identificado 2026-12-02, a partir do PAJ 04907, dentro de "Anexar prontos").
+    async with _sc.PAGE_LOCK:
+        page = await _get_page()
+        await page.goto(cx_url, wait_until="domcontentloaded", timeout=30000)
+        await _wait_pf_ajax(page); await page.wait_for_timeout(600)
+        if not await _resolver_conflito_login(page):
+            return {"ok": False, "status": "falha", "detalhe": _MSG_CONFLITO_SESSAO, "resultados": res}
+        await page.evaluate(_JS_ATIVA_ABA_GRUPO)
+        await _wait_pf_ajax(page); await page.wait_for_timeout(900)
+        visto: dict[str, bool] = {i: False for i in ids}
+        for i in ids:
+            try:
+                if await page.evaluate(_JS_TRAMITE_NO_GRUPO, i):
+                    visto[i] = True
+                    if await page.evaluate(_JS_ADMITIR_TRAMITE, i):
+                        await _wait_pf_ajax(page, timeout=15000); await page.wait_for_timeout(800)
+                        res[i]["admitido"] = True
+                else:
+                    res[i]["admitido"] = None
+            except Exception as e:  # noqa: BLE001
+                _log.warning("concluir_paj: admitir %s falhou: %s", i, e)
+
+        await page.goto(cx_url, wait_until="domcontentloaded", timeout=30000)
+        await _wait_pf_ajax(page); await page.wait_for_timeout(700)
+        marcados = 0
+        for i in ids:
+            try:
+                achou_caixa = await page.evaluate(_JS_TRAMITE_NA_CAIXA, i)
+                if achou_caixa:
+                    visto[i] = True
+                    if await page.evaluate(_JS_MARCA_CHECKBOX, i):
+                        marcados += 1
+            except Exception as e:  # noqa: BLE001
+                _log.warning("concluir_paj: marcar %s falhou: %s", i, e)
+        if marcados:
+            await page.evaluate(_JS_CLICA_BTN_CONCLUIR)
+            await _wait_pf_ajax(page, timeout=15000); await page.wait_for_timeout(1300)
+
+        await page.goto(cx_url, wait_until="domcontentloaded", timeout=30000)
+        await _wait_pf_ajax(page); await page.wait_for_timeout(600)
+        na_caixa = {i: await page.evaluate(_JS_TRAMITE_NA_CAIXA, i) for i in ids}
+        await page.evaluate(_JS_ATIVA_ABA_GRUPO)
+        await _wait_pf_ajax(page); await page.wait_for_timeout(800)
+        no_grupo = {i: await page.evaluate(_JS_TRAMITE_NO_GRUPO, i) for i in ids}
+        for i in ids:
+            ausente_agora = not na_caixa[i] and not no_grupo[i]
+            if ausente_agora and not visto[i]:
+                # Nunca foi encontrado (nem na aba grupo, nem na caixa pessoal) em NENHUM
+                # momento desta chamada — já estava ausente ANTES de começarmos. Não é uma
+                # conclusão desta execução (provável conclusão manual anterior, ou id errado).
+                res[i]["concluido"] = False
+                res[i]["ja_ausente"] = True
             else:
-                res[i]["admitido"] = None
-        except Exception as e:  # noqa: BLE001
-            _log.warning("concluir_paj: admitir %s falhou: %s", i, e)
+                res[i]["concluido"] = ausente_agora
 
-    await page.goto(cx_url, wait_until="domcontentloaded", timeout=30000)
-    await _wait_pf_ajax(page); await page.wait_for_timeout(700)
-    marcados = 0
-    for i in ids:
-        try:
-            achou_caixa = await page.evaluate(_JS_TRAMITE_NA_CAIXA, i)
-            if achou_caixa:
-                visto[i] = True
-                if await page.evaluate(_JS_MARCA_CHECKBOX, i):
-                    marcados += 1
-        except Exception as e:  # noqa: BLE001
-            _log.warning("concluir_paj: marcar %s falhou: %s", i, e)
-    if marcados:
-        await page.evaluate(_JS_CLICA_BTN_CONCLUIR)
-        await _wait_pf_ajax(page, timeout=15000); await page.wait_for_timeout(1300)
-
-    await page.goto(cx_url, wait_until="domcontentloaded", timeout=30000)
-    await _wait_pf_ajax(page); await page.wait_for_timeout(600)
-    na_caixa = {i: await page.evaluate(_JS_TRAMITE_NA_CAIXA, i) for i in ids}
-    await page.evaluate(_JS_ATIVA_ABA_GRUPO)
-    await _wait_pf_ajax(page); await page.wait_for_timeout(800)
-    no_grupo = {i: await page.evaluate(_JS_TRAMITE_NO_GRUPO, i) for i in ids}
-    for i in ids:
-        ausente_agora = not na_caixa[i] and not no_grupo[i]
-        if ausente_agora and not visto[i]:
-            # Nunca foi encontrado (nem na aba grupo, nem na caixa pessoal) em NENHUM
-            # momento desta chamada — já estava ausente ANTES de começarmos. Não é uma
-            # conclusão desta execução (provável conclusão manual anterior, ou id errado).
-            res[i]["concluido"] = False
-            res[i]["ja_ausente"] = True
+        concluidos = [i for i in ids if res[i]["concluido"]]
+        ja_ausentes = [i for i in ids if res[i]["ja_ausente"]]
+        if len(concluidos) == len(ids):
+            status, ok = "concluido", True
+            detalhe = f"{len(concluidos)}/{len(ids)} trâmite(s) concluído(s)."
+        elif len(ja_ausentes) == len(ids):
+            status, ok = "ja_ausente", False
+            detalhe = (f"{len(ja_ausentes)}/{len(ids)} trâmite(s) já estava(m) ausente(s) da caixa/grupo "
+                       "antes desta execução — provavelmente já concluído(s) manualmente. Nada foi alterado agora.")
+        elif concluidos or ja_ausentes:
+            status, ok = "parcial", False
+            detalhe = (f"{len(concluidos)}/{len(ids)} concluído(s) agora, {len(ja_ausentes)} já ausente(s) "
+                       "antes desta execução.")
         else:
-            res[i]["concluido"] = ausente_agora
-
-    concluidos = [i for i in ids if res[i]["concluido"]]
-    ja_ausentes = [i for i in ids if res[i]["ja_ausente"]]
-    if len(concluidos) == len(ids):
-        status, ok = "concluido", True
-        detalhe = f"{len(concluidos)}/{len(ids)} trâmite(s) concluído(s)."
-    elif len(ja_ausentes) == len(ids):
-        status, ok = "ja_ausente", False
-        detalhe = (f"{len(ja_ausentes)}/{len(ids)} trâmite(s) já estava(m) ausente(s) da caixa/grupo "
-                   "antes desta execução — provavelmente já concluído(s) manualmente. Nada foi alterado agora.")
-    elif concluidos or ja_ausentes:
-        status, ok = "parcial", False
-        detalhe = (f"{len(concluidos)}/{len(ids)} concluído(s) agora, {len(ja_ausentes)} já ausente(s) "
-                   "antes desta execução.")
-    else:
-        status, ok = "falha", False
-        detalhe = f"{len(concluidos)}/{len(ids)} trâmite(s) concluído(s)."
-    return {"ok": ok, "status": status, "detalhe": detalhe, "resultados": res}
+            status, ok = "falha", False
+            detalhe = f"{len(concluidos)}/{len(ids)} trâmite(s) concluído(s)."
+        return {"ok": ok, "status": status, "detalhe": detalhe, "resultados": res}
 
 
 # ---------------------------------------------------------------------------

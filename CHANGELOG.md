@@ -6,6 +6,133 @@ Convenção: [SemVer](https://semver.org/) (MAJOR.MINOR.PATCH). O número atual 
 O versionamento começou nesta entrada (1.3.0) — mudanças anteriores a ela não foram
 catalogadas retroativamente.
 
+## [1.9.22] — 2026-12-03
+
+### Corrigido
+- `listar_caixa_grupo` ("Sincronizar caixa"): o loop de retry (até 2 tentativas, já usado
+  para conflito de sessão e "0 grupos descobertos") não envolvia o próprio `page.goto()`
+  em try/except — quando um conflito de sessão concorrente no SISDPU abortava a NAVEGAÇÃO
+  em si (`net::ERR_ABORTED`, mesma causa já corrigida em `detalhes_paj` na v1.9.21), a
+  exceção escapava do loop na hora, sem nenhuma 2ª tentativa, e só era pega genericamente
+  pelo chamador (`listar_pendentes`), que desistia mostrando "Falha temporária ao ler a
+  caixa no SISDPU... clique em 'Sincronizar caixa' de novo" — relatado pelo usuário em
+  03/12/2026 (apareceu ao anexar PAJs). Agora cada tentativa do loop tem seu próprio
+  try/except: uma falha de navegação aciona a releitura automática, igual já acontecia
+  para os outros dois motivos de releitura.
+
+## [1.9.21] — 2026-12-02
+
+### Corrigido
+- `detalhes_paj` (leitura do nome/CPF de cada PAJ na "Sincronizar caixa"): quando um
+  conflito de sessão concorrente no SISDPU (ex.: o Defensor com o SISDPU aberto na
+  própria janela ao mesmo tempo que o painel) abortava a NAVEGAÇÃO em si
+  (`page.goto` → `net::ERR_ABORTED`), a função desistia na hora e devolvia `{}`
+  silenciosamente — e esse `{}` era cacheado por 10 min como se fosse um sucesso
+  legítimo (PAJ sem CPF/assistido), em vez de ser tratado como falha. Resultado: a
+  sincronização "funcionava" (sem nenhum aviso de erro), mas trazia alguns PAJs sem
+  nome/CPF por até 10 minutos — relatado pelo usuário em 02/12/2026 (sincronização das
+  16:28, 2 de 5 PAJs sem nome/CPF; corrigiu sozinho ao sincronizar de novo depois).
+  Agora `detalhes_paj` relê do zero (igual já fazia `listar_caixa_grupo`) quando a
+  navegação falha, e sempre retorna `{"erro": ...}` em caso de falha real — nunca mais
+  `{}` disfarçado de sucesso — para que o resultado não seja cacheado como válido.
+
+## [1.9.20] — 2026-12-02
+
+### Adicionado
+- Fila Automática: nova seção retrátil ("+" no fim do cabeçalho da tabela, com uma
+  bolinha vermelha quando algum PAJ tiver uma etapa falhada) que revela 3 colunas —
+  Movimentado, Tramitado, Concluído — com o resultado da ÚLTIMA tentativa de cada etapa
+  por PAJ (igual ao selo já usado em "PAJs Concluídos"). Quando a tramitação ou a
+  conclusão do trâmite originário falhou, aparece um botão para retentar SÓ aquela
+  etapa, sem reanexar documentos (evita duplicar a movimentação — caso do PAJ 04907).
+  Quando a movimentação falhou, nada foi anexado ainda, então o botão reaproveita o
+  fluxo completo normal ("Anexar ao PAJ"). Ao ter sucesso em todas as etapas, o PAJ sai
+  da lista normalmente (via a sincronização que já roda ao final).
+
+## [1.9.19] — 2026-12-02
+
+### Corrigido
+- Causa raiz encontrada para a falha "Movimentou, mas a conclusão do trâmite falhou"
+  (ex.: PAJ 2026/029-04907, durante "Anexar prontos"): `movimentar_paj`, `tramitar_paj` e
+  `concluir_paj` não protegiam a página compartilhada do SISDPU com o mesmo lock que
+  `listar_caixa_grupo` já usa — uma sincronização de caixa disparada em segundo plano
+  logo após o PAJ anterior podia navegar a página NO MEIO de uma dessas operações
+  (`concluir_paj` é a mais exposta: faz 3 idas e voltas à mesma página) e corromper o
+  resultado, mesmo com a movimentação e a tramitação certas. Agora as três também usam o
+  lock — ficam enfileiradas entre si e com qualquer sincronização de caixa concorrente,
+  em vez de disputar a mesma página ao mesmo tempo.
+
+## [1.9.18] — 2026-12-02
+
+### Corrigido
+- "Sincronizar caixa" (e a sincronização automática ao final de cada anexação): quando a
+  leitura da caixa falhava por uma falha TRANSITÓRIA conhecida (a página do SISDPU estava
+  navegando por outra ação no mesmo instante — ex.: "Anexar prontos"/"Anexar ao PAJ"
+  processando o próximo PAJ), o painel mostrava um aviso técnico de erro na tela mesmo sem
+  nada de errado de fato (o problema se resolve sozinho em segundos). Agora, nesse caso
+  específico, tenta de novo em silêncio (sem mexer em nada na tela) e só mostra o erro se a
+  retentativa também falhar.
+
+## [1.9.17] — 2026-12-02
+
+### Adicionado
+- Botão "Anexar prontos" na Fila Automática: anexa ao PAJ (movimenta → tramita → conclui
+  no SISDPU), em fila e um de cada vez, todos os PAJs atualmente com status "Pronto para
+  anexar". Em caso de sucesso, cada um sai da lista sozinho (a sincronização que já roda ao
+  fim de cada anexação deixa de trazê-lo de volta, pois o trâmite foi concluído). Se algum
+  falhar, a rotina segue para os demais e mostra um resumo ao final com quantos falharam.
+
+## [1.9.16] — 2026-12-02
+
+### Corrigido
+- Sincronização da caixa de grupo (ex.: PREV_SAT): a leitura ocasionalmente voltava vazia
+  ("0 grupo(s) descoberto(s)") mesmo sem nenhum erro, porque o clique na aba "Caixa de
+  Entrada do Grupo" aguardava um tempo FIXO (1200ms) antes de ler a tabela — se o SISDPU
+  demorasse mais que isso para desenhá-la, a leitura saía vazia. Agora espera ATIVAMENTE
+  (até ~6s) a tabela aparecer, e relê do zero automaticamente se ainda assim vier com 0
+  grupos descobertos (sinal de soluço, não de ausência real de caixas).
+
+## [1.9.15] — 2026-12-02
+
+### Adicionado
+- Download de documentos (aba que abre o PDF): quando o SAT mostra a tela "Verificação
+  Pessoal" (reCAPTCHA "Não sou um robô") em vez do documento, o painel agora tenta marcar
+  a caixa e clicar "Enviar" sozinho, sem gastar o CapSolver. Só segue adiante quando o
+  reCAPTCHA aceita a caixa marcada SEM pedir desafio de imagens — se exigir imagens,
+  desiste de imediato e deixa como estava (resolução manual na janela, ou o CAPTCHA
+  automático do CapSolver, se ligado).
+
+## [1.9.14] — 2026-12-01
+
+### Alterado
+- O painel de progresso ("Processamento" — Levantamento, Baixar arquivos, Anexar ao PAJ
+  etc.) deixou de ser um modal bloqueante: agora é um painel flutuante no canto inferior
+  direito, minimizável (vira uma barra fina com status e botão de encerrar), que nunca
+  impede o uso do resto da tela enquanto a rotina roda.
+
+## [1.9.13] — 2026-11-30
+
+### Adicionado
+- Modal "Baixar mais documentos": links "marcar todos"/"nenhum" ao lado do nome de cada
+  grupo — útil para grupos com dezenas de itens (ex.: Tarefas PAT), em vez de marcar um
+  por um.
+
+## [1.9.12] — 2026-11-30
+
+### Corrigido
+- **Filtro de NB/protocolo sem efeito em PAJ com "Múltiplos Requerimentos"**: o filtro
+  só era aplicado na 1ª rodada (antes de existir lista de batimento) — mas é só DEPOIS
+  dela que um PAJ é pausado por "Múltiplos Requerimentos", exatamente o caso em que o
+  Defensor mais precisa do filtro. Agora, salvar o filtro reaplica a correção na hora
+  sobre a lista de batimento já existente, desde que ainda não tenha sido revisada
+  manualmente (identificado nos PAJs 2026/029-04234 e 2026/029-04492).
+
+### Alterado
+- Itens com status "sem dados no SAT" (ex.: Histórico de Créditos, Laudo Social/Médico
+  sem retorno) deixam de ficar ocultos no modal "Baixar mais" e no PDF "Levantamento
+  SAT" — agora aparecem com "(sem dados no SAT)", como prova de que o tipo foi
+  consultado e não apenas omitido da lista.
+
 ## [1.9.11] — 2026-11-17
 
 ### Alterado

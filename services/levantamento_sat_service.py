@@ -132,12 +132,14 @@ def _cor_status_pendente(it: dict) -> tuple[float, float, float]:
 
 def _montar_grupos(itens: list[dict], tipos_por_key: dict) -> list[dict]:
     """Agrupa por `grupo` do catálogo `TIPOS_DOCUMENTOS`, na mesma ordem usada no modal
-    "Baixar mais". Oculta só o que não faz sentido listar (sem_dados/descartado)."""
+    "Baixar mais". Oculta só "descartado" (subtarefa/duplicata) — "sem_dados" (SAT
+    consultado e sem documento) FICA na lista, como prova de que aquele tipo foi
+    consultado (pedido do usuário, 2026-11-30)."""
     grupos_ordem: list[str] = []
     for t in sat_client.TIPOS_DOCUMENTOS:
         if t["grupo"] not in grupos_ordem:
             grupos_ordem.append(t["grupo"])
-    vis = [it for it in itens if it.get("status") not in ("sem_dados", "descartado")]
+    vis = [it for it in itens if it.get("status") != "descartado"]
     out = []
     for g in grupos_ordem:
         rows = []
@@ -286,7 +288,7 @@ def gerar_pdf_levantamento_sat(paj_norm: str, *, nomes_rodada_atual: list[str] |
     itens_i: list[dict] = []
     if sat_service.tem_instituidor(paj_norm):
         itens_i = [it for it in (sat_service.inventario_paj(paj_norm, escopo="instituidor").get("itens") or [])
-                  if it.get("status") not in ("sem_dados", "descartado")]
+                  if it.get("status") != "descartado"]
     atual_i, passado_i, nao_anex_i = _classificar(itens_i, nomes_atuais)
 
     def _grupos(rows_a: list[dict], rows_i: list[dict]) -> list[dict]:

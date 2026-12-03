@@ -574,6 +574,22 @@ async def processar(paj_norm: str, grupo: str = "", dry: int = 0, prazo: int = 0
     return EventSourceResponse(_stream_processar(paj_norm, grupo, bool(dry), int(prazo), bool(manual)))
 
 
+async def _stream_retentar_etapa(paj_norm: str, etapa: str):
+    async for ev in sat_service.retentar_etapa_stream(paj_norm, etapa):
+        if ev.get("done"):
+            yield {"event": "done", "data": json.dumps(ev.get("resultado", {}), ensure_ascii=False)}
+        else:
+            yield {"event": "log", "data": json.dumps(ev, ensure_ascii=False)}
+
+
+@router.get("/api/sat/{paj_norm}/retentar-etapa")
+async def retentar_etapa(paj_norm: str, etapa: str):
+    """SSE: retenta SÓ a tramitação (etapa=tram) ou a conclusão do trâmite originário
+    (etapa=concl) do último processamento deste PAJ, sem reanexar documentos — usado
+    pela seção retrátil "etapas" da Fila Automática quando uma dessas duas falhou."""
+    return EventSourceResponse(_stream_retentar_etapa(paj_norm, etapa))
+
+
 async def _stream_baixar_complementar(paj_norm: str, cpf: str, nome: str, delay: float,
                                       bloqueio: float, alvos_csv: str, escopo: str = "assistido",
                                       delay_max: float | None = None):
